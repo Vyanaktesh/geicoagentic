@@ -1,0 +1,864 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GEICO Auto Damage Claim — AI Process Simulator</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.6/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = {
+    theme: {
+      extend: {
+        colors: {
+          navy: '#0F172A', slate2: '#1E293B', slate3: '#334155',
+          brand: '#3B82F6', amber2: '#F59E0B', cust: '#A855F7',
+        },
+        keyframes: {
+          glow: { '0%,100%': { boxShadow: '0 0 0px rgba(59,130,246,0.5)' }, '50%': { boxShadow: '0 0 24px rgba(59,130,246,0.9)' } },
+          glowAmber: { '0%,100%': { boxShadow: '0 0 0px rgba(245,158,11,0.5)' }, '50%': { boxShadow: '0 0 22px rgba(245,158,11,0.9)' } },
+          glowRed: { '0%,100%': { boxShadow: '0 0 0px rgba(239,68,68,0.5)' }, '50%': { boxShadow: '0 0 22px rgba(239,68,68,0.95)' } },
+          fadeUp: { '0%': { opacity: 0, transform: 'translateY(14px)' }, '100%': { opacity: 1, transform: 'translateY(0)' } },
+          pop: { '0%': { opacity: 0, transform: 'scale(0.8)' }, '100%': { opacity: 1, transform: 'scale(1)' } },
+          dash: { to: { strokeDashoffset: 0 } },
+          floaty: { '0%,100%': { transform: 'translateY(0)' }, '50%': { transform: 'translateY(-8px)' } },
+        },
+        animation: {
+          glow: 'glow 1.6s ease-in-out infinite',
+          glowAmber: 'glowAmber 1.8s ease-in-out infinite',
+          glowRed: 'glowRed 1.3s ease-in-out infinite',
+          fadeUp: 'fadeUp 0.5s ease-out both',
+          pop: 'pop 0.4s ease-out both',
+          floaty: 'floaty 4s ease-in-out infinite',
+        },
+      },
+    },
+  };
+</script>
+<style>
+  html, body { background: #0F172A; color: #E2E8F0; font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #334155; border-radius: 8px; }
+  .grad-text { background: linear-gradient(90deg,#3B82F6,#A855F7); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .card { background: rgba(30,41,59,0.6); border: 1px solid rgba(51,65,85,0.8); backdrop-filter: blur(6px); }
+  .trace { stroke-dasharray: 8 8; animation: dash 1.2s linear forwards; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef } = React;
+
+/* ============================================================
+   PROCESS MODEL  (single source of truth — matches NARRATIVE.md)
+   ============================================================ */
+const POOLS = {
+  customer:  { label: 'Customer',  color: '#A855F7' },
+  geico:     { label: 'GEICO',     color: '#3B82F6' },
+  bodyshop:  { label: 'Body Shop', color: '#94A3B8' },
+};
+
+// task type → icon
+const TYPE_ICON = { automated: '⚙️', human: '👤', manual: '📋', message: '✉️' };
+
+// The main process nodes, in flow order.
+const NODES = [
+  { id:'intake',           name:'Claims Assistant',            pool:'geico', lane:'Claims Assistant',         type:'automated', desc:'Conversational FNOL intake — collects what happened, when, where, injuries, other vehicle, drivability, damage areas and estimate preference.', mot:true,  motLabel:'Filing the claim' },
+  { id:'coverage_verify',  name:'Coverage Verification',       pool:'geico', lane:'Intake & Triage System',   type:'automated', desc:'Checks the policy is active and the loss is covered.', gateway:1 },
+  { id:'fraud_screen',     name:'Fraud Screening',             pool:'geico', lane:'Intake & Triage System',   type:'automated', desc:'Runs anomaly / fraud indicators on the claim.', gateway:2 },
+  { id:'estimate',         name:'Photo Estimate',              pool:'geico', lane:'Photo Estimate System',    type:'automated', desc:'Generates a repair estimate from the uploaded photos.', gateway:3 },
+  { id:'estimator_review', name:'Estimator Review (Joaquin)',  pool:'geico', lane:'Damage Estimator',         type:'manual',    desc:'Joaquin reviews/confirms the system estimate, or inspects in person if photos were insufficient.', gateway:4 },
+  { id:'present_estimate', name:'Present Estimate',            pool:'geico', lane:'Intake & Triage System',   type:'automated', desc:'Presents estimate ($2,340), deductible ($500) and net payment ($1,840) to the customer.', gateway:5, mot:true, motLabel:'Receiving the estimate' },
+  { id:'payment',          name:'Payment',                     pool:'geico', lane:'Payments System',          type:'automated', desc:'Issues the net payment of $1,840 to Renata via her chosen method.', mot:true, motLabel:'Getting paid' },
+  { id:'supplement',       name:'Supplement Review (Adaeze)',  pool:'geico', lane:'Claims Adjuster',          type:'manual',    desc:'Body shop finds hidden damage and raises a $410 supplement; Adaeze approves or denies.', gateway:6 },
+  { id:'closure',          name:'Claim Closed',                pool:'geico', lane:'Intake & Triage System',   type:'automated', desc:'Repair complete, shop paid, claim closed.', mot:true, motLabel:'Claim closure' },
+];
+
+const GATEWAYS = {
+  1: { q:'Coverage valid?',                          yes:'Continue',            no:'Denial letter → END',        afterId:'coverage_verify' },
+  2: { q:'Fraud flag raised?',                        yes:'Refer to SIU → END',  no:'Continue',                   afterId:'fraud_screen' },
+  3: { q:'Photos sufficient?',                        yes:'Continue',            no:'In-person inspection',       afterId:'estimate' },
+  4: { q:'Repair cost above total-loss threshold?',   yes:'Total-loss → END',    no:'Repairable, continue',       afterId:'estimator_review' },
+  5: { q:'Estimate accepted or disputed?',            yes:'Payment',             no:'Adjuster re-review',         afterId:'present_estimate' },
+  6: { q:'Supplement approved or denied?',            yes:'Pay shop → close',    no:'Notify shop, dispute option',afterId:'supplement' },
+};
+
+const END_STATES = {
+  denied:     { icon:'❌', label:'Claim Denied',                    sub:'Coverage failure at Gateway 1',   color:'#EF4444' },
+  siu:        { icon:'🔍', label:'Referred to Special Investigations', sub:'Fraud flag at Gateway 2',      color:'#F59E0B' },
+  total_loss: { icon:'🚗', label:'Total Loss Settlement',           sub:'Above threshold at Gateway 4',    color:'#F59E0B' },
+  closed:     { icon:'✅', label:'Repair Claim Closed',             sub:'Main path — Renata’s story', color:'#22C55E' },
+};
+
+const MONEY = { deductible:500, estimate:2340, net:1840, supplement:410 };
+
+// FNOL question script for the Claims Assistant
+const FNOL = [
+  { key:'what',    bot:"Hi, I'm your GEICO Claims Assistant. I'm sorry you've had an incident — let's get your claim started. First: what happened?", demo:"I was rear-ended at a red light." },
+  { key:'when',    bot:"Thanks. When did this happen (date and time)?", demo:"Yesterday around 5:45 PM." },
+  { key:'where',   bot:"And where did it happen?", demo:"At the intersection of Peachtree St and 10th, Atlanta." },
+  { key:'injuries',bot:"Was anyone injured?", demo:"No, everyone is okay." },
+  { key:'other',   bot:"Was another vehicle involved?", demo:"Yes, one other vehicle." },
+  { key:'drivable',bot:"Is your car still drivable?", demo:"Yes, it's drivable." },
+  { key:'damage',  bot:"Please describe the damage.", demo:"The rear bumper and trunk are crushed." },
+  { key:'areas',   bot:"Which areas of the vehicle are affected?", demo:"Rear bumper, trunk, and tail lights." },
+  { key:'method',  bot:"How would you like your estimate — by photo upload, or an in-person inspection?", demo:"By photos." },
+  { key:'photos',  bot:"Great. Please upload photos of the damage and I'll get your estimate started. 📷", demo:"[uploaded 4 photos]", upload:true },
+];
+
+/* ============================================================
+   SCENARIO ENGINE — deterministic routing
+   ============================================================ */
+// scenario flags steer which end-state the run reaches.
+function runEngine(s) {
+  // returns { sequence:[{nodeId, gateway?, decision?}], endState }
+  const seq = [];
+  seq.push({ nodeId:'intake' });
+
+  seq.push({ nodeId:'coverage_verify', gateway:1, decision: s.coverage_valid });
+  if (!s.coverage_valid) return { sequence: seq, endState:'denied' };
+
+  seq.push({ nodeId:'fraud_screen', gateway:2, decision: s.fraud_flagged });
+  if (s.fraud_flagged) return { sequence: seq, endState:'siu' };
+
+  seq.push({ nodeId:'estimate', gateway:3, decision: s.photos_sufficient });
+  // photos insufficient → in-person inspection (still continues, just flagged)
+  seq.push({ nodeId:'estimator_review', gateway:4, decision: !s.total_loss, inspection: !s.photos_sufficient });
+  if (s.total_loss) return { sequence: seq, endState:'total_loss' };
+
+  seq.push({ nodeId:'present_estimate', gateway:5, decision: s.estimate_accepted });
+  // dispute → Adaeze re-review, then accepted on re-review (continues to payment)
+  seq.push({ nodeId:'payment', disputeReview: !s.estimate_accepted });
+
+  // supplement is optional and triggered from the dashboard, not the core run
+  seq.push({ nodeId:'closure' });
+  return { sequence: seq, endState:'closed' };
+}
+
+const DEFAULT_SCENARIO = {
+  coverage_valid: true, fraud_flagged: false, photos_sufficient: true,
+  total_loss: false, estimate_accepted: true,
+};
+
+/* ============================================================
+   SMALL UI PRIMITIVES
+   ============================================================ */
+function Badge({ children, color='#3B82F6', anim }) {
+  return <span className={"inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold "+(anim||'')}
+    style={{ background: color+'22', color, border:'1px solid '+color+'66' }}>{children}</span>;
+}
+
+function MoTBadge({ struggle, label }) {
+  if (struggle) return <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold text-red-300 bg-red-500/15 border border-red-500/50 animate-glowRed">⚠️ Struggle</span>;
+  return <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold text-amber-300 bg-amber-500/15 border border-amber-500/50">🟡 MoT{label?': '+label:''}</span>;
+}
+
+function CountUp({ value, prefix='$', dur=900 }) {
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    let raf, start;
+    const step = (t) => { if(!start) start=t; const p=Math.min((t-start)/dur,1);
+      setN(Math.round(value*(1-Math.pow(1-p,3)))); if(p<1) raf=requestAnimationFrame(step); };
+    raf=requestAnimationFrame(step); return ()=>cancelAnimationFrame(raf);
+  }, [value]);
+  return <span>{prefix}{n.toLocaleString()}</span>;
+}
+
+/* ============================================================
+   NAV
+   ============================================================ */
+function Nav({ page, setPage, hasClaim }) {
+  const tabs = [['home','Home'],['file','File a Claim'],['status','Claim Status'],['explorer','Process Explorer']];
+  return (
+    <div className="sticky top-0 z-50 backdrop-blur bg-navy/80 border-b border-slate3">
+      <div className="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between">
+        <div className="flex items-center gap-2 cursor-pointer" onClick={()=>setPage('home')}>
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-brand to-cust grid place-items-center font-black text-white">G</div>
+          <span className="font-bold tracking-tight">GEICO <span className="text-slate-400 font-normal">Claim Simulator</span></span>
+        </div>
+        <div className="flex items-center gap-1">
+          {tabs.map(([k,l])=>(
+            <button key={k} onClick={()=>setPage(k)} disabled={(k==='status')&&!hasClaim}
+              className={"px-3 py-1.5 rounded-lg text-sm font-medium transition "+
+                (page===k?'bg-brand text-white':'text-slate-300 hover:bg-slate2 ')+
+                ((k==='status'&&!hasClaim)?'opacity-40 cursor-not-allowed':'')}>{l}</button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   HOME
+   ============================================================ */
+function Home({ setPage }) {
+  return (
+    <div className="max-w-5xl mx-auto px-4 py-16 text-center">
+      <div className="animate-floaty inline-block mb-6 text-6xl">🚗💥</div>
+      <h1 className="text-5xl md:text-6xl font-black tracking-tight mb-4">
+        The <span className="grad-text">Auto Damage Claim</span><br/>process, brought to life.
+      </h1>
+      <p className="text-slate-400 max-w-2xl mx-auto text-lg mb-8">
+        An interactive, AI-guided simulation of GEICO's end-to-end claim lifecycle — from first notice of loss
+        through estimate, payment, supplement and closure. Watch every pool, swim lane, XOR gateway and
+        Moment of Truth animate in real time.
+      </p>
+      <div className="flex flex-wrap gap-3 justify-center mb-14">
+        <button onClick={()=>setPage('file')} className="px-6 py-3 rounded-xl bg-brand hover:bg-blue-500 font-semibold text-white shadow-lg shadow-brand/30 transition">Start Your Claim →</button>
+        <button onClick={()=>setPage('explorer')} className="px-6 py-3 rounded-xl bg-slate2 hover:bg-slate3 font-semibold transition border border-slate3">View Full Process Map</button>
+      </div>
+      <div className="grid md:grid-cols-3 gap-4 text-left">
+        {[
+          ['🤖','AI Claims Assistant','A conversational agent collects your FNOL details in the correct order, then auto-routes the claim through the process graph.'],
+          ['🔀','6 XOR Gateways','Coverage, fraud, photo sufficiency, total-loss, dispute and supplement decisions — each visualized as a branching diamond.'],
+          ['🟡','Moments of Truth','Every customer touchpoint is highlighted, and Moments of Struggle are flagged in red so you can see where the experience breaks.'],
+        ].map(([i,t,d],x)=>(
+          <div key={x} className="card rounded-2xl p-5 animate-fadeUp" style={{animationDelay:(x*0.1)+'s'}}>
+            <div className="text-3xl mb-2">{i}</div>
+            <div className="font-bold mb-1">{t}</div>
+            <div className="text-sm text-slate-400">{d}</div>
+          </div>
+        ))}
+      </div>
+      <div className="mt-12 grid md:grid-cols-4 gap-3">
+        {Object.entries(END_STATES).map(([k,e])=>(
+          <div key={k} className="card rounded-xl p-3 flex items-center gap-2 text-sm">
+            <span className="text-xl">{e.icon}</span>
+            <div><div className="font-semibold leading-tight">{e.label}</div><div className="text-xs text-slate-500">{e.sub}</div></div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   LIVE TRACKER  (right panel of File Claim)
+   ============================================================ */
+function LiveTracker({ active, completed, decisions, endState }) {
+  return (
+    <div className="card rounded-2xl p-4 h-full overflow-auto">
+      <div className="flex items-center justify-between mb-3">
+        <div className="font-bold text-sm uppercase tracking-wider text-slate-400">Live Process Tracker</div>
+        <div className="flex gap-2 text-[10px]">
+          <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-brand inline-block"></span>active</span>
+          <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-green-500 inline-block"></span>done</span>
+        </div>
+      </div>
+      <div className="space-y-2">
+        {NODES.map((n) => {
+          const isActive = active === n.id;
+          const isDone = completed.includes(n.id);
+          const dec = decisions[n.gateway];
+          const pc = POOLS[n.pool].color;
+          return (
+            <div key={n.id}>
+              <div className={"rounded-xl px-3 py-2 border flex items-center gap-3 transition-all "+
+                (isActive ? 'border-brand bg-brand/10 animate-glow' :
+                 isDone ? 'border-green-600/50 bg-green-500/5' : 'border-slate3 bg-slate2/40 opacity-60')}>
+                <span className="text-lg">{isDone?'✅':TYPE_ICON[n.type]}</span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-semibold truncate flex items-center gap-2">{n.name}
+                    {n.mot && <span className="w-1.5 h-1.5 rounded-full bg-amber2 inline-block" title="Moment of Truth"></span>}
+                  </div>
+                  <div className="text-[11px]" style={{color:pc}}>{POOLS[n.pool].label} · {n.lane}</div>
+                </div>
+                {isActive && <span className="text-xs text-brand font-bold animate-pulse">●●●</span>}
+              </div>
+              {n.gateway && (isDone||isActive) && dec!==undefined && (
+                <div className="ml-8 my-1 animate-fadeUp">
+                  <Badge color={dec.go?'#22C55E':'#EF4444'}>◆ {GATEWAYS[n.gateway].q} → {dec.text}</Badge>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {endState && (
+        <div className="mt-4 rounded-xl p-4 text-center animate-pop border"
+          style={{borderColor:END_STATES[endState].color+'88', background:END_STATES[endState].color+'18'}}>
+          <div className="text-3xl mb-1">{END_STATES[endState].icon}</div>
+          <div className="font-bold" style={{color:END_STATES[endState].color}}>{END_STATES[endState].label}</div>
+          <div className="text-xs text-slate-400">{END_STATES[endState].sub}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+   FILE CLAIM  (chat + tracker)
+   ============================================================ */
+function FileClaim({ claim, setClaim, setPage, scenario, setScenario }) {
+  const [msgs, setMsgs] = useState([]);
+  const [step, setStep] = useState(0);          // index into FNOL
+  const [input, setInput] = useState('');
+  const [phase, setPhase] = useState('intake');  // intake | processing | done
+  const [active, setActive] = useState(null);
+  const [completed, setCompleted] = useState([]);
+  const [decisions, setDecisions] = useState({});
+  const [endState, setEndState] = useState(null);
+  const [showScenario, setShowScenario] = useState(false);
+  const scrollRef = useRef();
+
+  useEffect(()=>{ if(scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [msgs, phase]);
+
+  // kick off first bot question
+  useEffect(()=>{ if(msgs.length===0){ setMsgs([{from:'bot', text:FNOL[0].bot}]); } }, []);
+
+  function pushUser(text){ setMsgs(m=>[...m,{from:'user',text}]); }
+  function pushBot(text){ setMsgs(m=>[...m,{from:'bot',text}]); }
+
+  function answer(text){
+    if(phase!=='intake') return;
+    pushUser(text);
+    const next = step+1;
+    setTimeout(()=>{
+      if(next < FNOL.length){ pushBot(FNOL[next].bot); setStep(next); }
+      else { startProcessing(); }
+    }, 400);
+  }
+
+  function handleSend(){
+    if(!input.trim()) return; answer(input.trim()); setInput('');
+  }
+
+  function runDemo(){
+    // auto-fill remaining answers then process
+    let i = step;
+    const tick = () => {
+      if(i < FNOL.length){
+        const q = FNOL[i];
+        pushUser(q.demo);
+        const ni = i+1;
+        setTimeout(()=>{ if(ni<FNOL.length){ pushBot(FNOL[ni].bot); } i=ni; setStep(ni);
+          if(ni<FNOL.length) setTimeout(tick,650); else startProcessing();
+        }, 450);
+      }
+    };
+    tick();
+  }
+
+  function startProcessing(){
+    setPhase('processing');
+    pushBot("Thanks, Renata. Photos received ✓ — submitting your claim to our intake & triage system now…");
+    const { sequence, endState } = runEngine(scenario);
+    const newClaim = { id:'GE-'+Math.floor(100000+Math.random()*900000), scenario:{...scenario}, sequence, endState,
+      answers: FNOL.reduce((a,q,i)=>({...a,[q.key]:'(captured)'}),{}) };
+    let idx = 0; const done=[]; const decs={};
+    const advance = () => {
+      if(idx >= sequence.length){
+        setPhase('done'); setActive(null); setEndState(endState);
+        setClaim({...newClaim});
+        const e = END_STATES[endState];
+        pushBot(`Claim ${newClaim.id} reached an end state: ${e.icon} ${e.label}. ${endState==='closed' ? 'Open the Claim Status dashboard to see your estimate, payment and supplement details.' : ''}`);
+        return;
+      }
+      const s = sequence[idx];
+      setActive(s.nodeId);
+      if(s.gateway){
+        const g = GATEWAYS[s.gateway];
+        // decide go/stop + text
+        let go=true, text=g.yes;
+        if(s.gateway===1){ go=s.decision; text=s.decision?g.yes:g.no; }
+        if(s.gateway===2){ go=!s.decision; text=s.decision?g.yes:g.no; }
+        if(s.gateway===3){ go=true; text=s.decision?g.yes:g.no; }
+        if(s.gateway===4){ go=s.decision; text=s.decision?g.no:g.yes; } // decision=!total_loss
+        if(s.gateway===5){ go=true; text=s.decision?g.yes:'Disputed → '+g.no; }
+        if(s.gateway===6){ go=true; text=g.yes; }
+        decs[s.gateway]={go,text}; setDecisions({...decs});
+      }
+      if(s.inspection) pushBot("📋 Photos were insufficient — routing to Joaquin for an in-person inspection.");
+      if(s.disputeReview) pushBot("📋 Estimate disputed — Adaeze re-reviewed and the revised estimate was accepted.");
+      setTimeout(()=>{ done.push(s.nodeId); setCompleted([...done]); idx++; setTimeout(advance, 250); }, 1000);
+    };
+    setTimeout(advance, 700);
+  }
+
+  function reset(){
+    setMsgs([{from:'bot',text:FNOL[0].bot}]); setStep(0); setPhase('intake');
+    setActive(null); setCompleted([]); setDecisions({}); setEndState(null); setClaim(null);
+  }
+
+  const cur = FNOL[step];
+  return (
+    <div className="max-w-7xl mx-auto px-4 py-6 grid lg:grid-cols-2 gap-4" style={{minHeight:'80vh'}}>
+      {/* CHAT */}
+      <div className="card rounded-2xl flex flex-col" style={{height:'80vh'}}>
+        <div className="px-4 py-3 border-b border-slate3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-gradient-to-br from-brand to-cust grid place-items-center">🤖</div>
+            <div><div className="font-bold text-sm">GEICO Claims Assistant</div><div className="text-[11px] text-green-400">● online</div></div>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={()=>setShowScenario(s=>!s)} className="text-xs px-2 py-1 rounded-lg bg-slate2 hover:bg-slate3 border border-slate3">⚙ Scenario</button>
+            <button onClick={reset} className="text-xs px-2 py-1 rounded-lg bg-slate2 hover:bg-slate3 border border-slate3">↻ Reset</button>
+          </div>
+        </div>
+
+        {showScenario && (
+          <div className="px-4 py-3 border-b border-slate3 bg-slate2/40 text-xs space-y-2 animate-fadeUp">
+            <div className="text-slate-400 mb-1">Steer the outcome (defaults = Renata's happy path):</div>
+            {[
+              ['coverage_valid','Coverage valid', true],
+              ['fraud_flagged','Fraud flag raised', false],
+              ['photos_sufficient','Photos sufficient', true],
+              ['total_loss','Above total-loss threshold', false],
+              ['estimate_accepted','Estimate accepted', true],
+            ].map(([k,l])=>(
+              <label key={k} className="flex items-center justify-between gap-2 cursor-pointer">
+                <span>{l}</span>
+                <input type="checkbox" checked={scenario[k]} disabled={phase!=='intake'}
+                  onChange={e=>setScenario(s=>({...s,[k]:e.target.checked}))} className="accent-brand w-4 h-4"/>
+              </label>
+            ))}
+          </div>
+        )}
+
+        <div ref={scrollRef} className="flex-1 overflow-auto p-4 space-y-3">
+          {msgs.map((m,i)=>(
+            <div key={i} className={"flex animate-fadeUp "+(m.from==='user'?'justify-end':'justify-start')}>
+              <div className={"max-w-[80%] px-3 py-2 rounded-2xl text-sm "+
+                (m.from==='user'?'bg-brand text-white rounded-br-sm':'bg-slate2 border border-slate3 rounded-bl-sm')}>
+                {m.text}
+              </div>
+            </div>
+          ))}
+          {phase==='processing' && <div className="text-center text-xs text-slate-500 animate-pulse">processing claim…</div>}
+        </div>
+
+        {/* input area */}
+        <div className="p-3 border-t border-slate3">
+          {phase==='intake' && (
+            <>
+              {step===0 && (
+                <button onClick={runDemo} className="w-full mb-2 px-3 py-2 rounded-xl bg-amber2/20 border border-amber2/50 text-amber-200 text-sm font-semibold hover:bg-amber2/30">
+                  ▶ Demo Mode — auto-run the full happy path
+                </button>
+              )}
+              {cur && cur.upload ? (
+                <button onClick={()=>answer('[uploaded 4 photos]')} className="w-full px-3 py-2 rounded-xl bg-slate2 border border-dashed border-slate3 hover:border-brand text-sm">
+                  📷 Click to simulate photo upload
+                </button>
+              ) : (
+                <div className="flex gap-2">
+                  <input value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==='Enter'&&handleSend()}
+                    placeholder={cur ? 'Type your answer…' : ''} className="flex-1 bg-slate2 border border-slate3 rounded-xl px-3 py-2 text-sm outline-none focus:border-brand"/>
+                  <button onClick={handleSend} className="px-4 py-2 rounded-xl bg-brand hover:bg-blue-500 text-white text-sm font-semibold">Send</button>
+                </div>
+              )}
+            </>
+          )}
+          {phase==='done' && (
+            <div className="flex gap-2">
+              {endState==='closed' && <button onClick={()=>setPage('status')} className="flex-1 px-3 py-2 rounded-xl bg-green-600 hover:bg-green-500 text-white text-sm font-semibold">Open Claim Status →</button>}
+              <button onClick={()=>setPage('explorer')} className="flex-1 px-3 py-2 rounded-xl bg-slate2 border border-slate3 text-sm font-semibold">View Process Map</button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* TRACKER */}
+      <div style={{height:'80vh'}}>
+        <LiveTracker active={active} completed={completed} decisions={decisions} endState={endState}/>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   DASHBOARD
+   ============================================================ */
+function Dashboard({ claim, setPage }) {
+  const [supp, setSupp] = useState(false);
+  const [suppStage, setSuppStage] = useState(0); // 0 none,1 requested,2 review,3 approved,4 paid
+  const [method, setMethod] = useState('deposit');
+
+  if(!claim || claim.endState!=='closed'){
+    return (
+      <div className="max-w-3xl mx-auto px-4 py-20 text-center">
+        <div className="text-5xl mb-4">📄</div>
+        <h2 className="text-2xl font-bold mb-2">No closed claim yet</h2>
+        <p className="text-slate-400 mb-6">The dashboard shows the detailed status for a closed repair claim. File a claim on the happy path to populate it.</p>
+        <button onClick={()=>setPage('file')} className="px-5 py-2.5 rounded-xl bg-brand hover:bg-blue-500 font-semibold text-white">File a Claim →</button>
+      </div>
+    );
+  }
+
+  function runSupplement(){
+    setSupp(true); setSuppStage(1);
+    setTimeout(()=>setSuppStage(2),900);
+    setTimeout(()=>setSuppStage(3),2000);
+    setTimeout(()=>setSuppStage(4),3000);
+  }
+
+  const timeline = [
+    ['🤖','Claims Assistant','FNOL intake completed','done'],
+    ['⚙️','Intake & Triage','Coverage verified · fraud cleared','done'],
+    ['⚙️','Photo Estimate','Estimate generated from photos','done'],
+    ['📋','Joaquin (Estimator)','Confirmed estimate $2,340 · repairable','done'],
+    ['⚙️','Estimate presented','$2,340 − $500 deductible = $1,840','done'],
+    ['⚙️','Payments','Net $1,840 issued to Renata','done'],
+    ['🔧','Body Shop','Repair in progress','active'],
+    ['✅','Claim','Closed on completion','pending'],
+  ];
+
+  return (
+    <div className="max-w-6xl mx-auto px-4 py-6">
+      <div className="flex flex-wrap items-end justify-between gap-3 mb-5">
+        <div>
+          <div className="text-xs uppercase tracking-wider text-slate-400">Claim Status Dashboard</div>
+          <h2 className="text-2xl font-black">Claim {claim.id}</h2>
+        </div>
+        <Badge color="#22C55E">✅ Repair Claim — Open / In Repair</Badge>
+      </div>
+
+      {/* metrics */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+        {[
+          ['Repair Estimate', MONEY.estimate, '#3B82F6'],
+          ['Deductible', MONEY.deductible, '#94A3B8'],
+          ['Net Payment', MONEY.net, '#22C55E'],
+          ['Supplement', supp?MONEY.supplement:0, '#F59E0B'],
+        ].map(([l,v,c],i)=>(
+          <div key={i} className="card rounded-2xl p-4">
+            <div className="text-xs text-slate-400 mb-1">{l}</div>
+            <div className="text-2xl font-black" style={{color:c}}><CountUp value={v}/></div>
+          </div>
+        ))}
+      </div>
+
+      <div className="grid lg:grid-cols-2 gap-4">
+        {/* timeline */}
+        <div className="card rounded-2xl p-5">
+          <div className="font-bold mb-4 flex items-center gap-2">Claim Timeline <MoTBadge/></div>
+          <div className="relative pl-6">
+            <div className="absolute left-2 top-1 bottom-1 w-0.5 bg-slate3"></div>
+            {timeline.map(([ic,t,d,st],i)=>(
+              <div key={i} className="relative mb-4 animate-fadeUp" style={{animationDelay:(i*0.07)+'s'}}>
+                <div className={"absolute -left-[18px] w-5 h-5 rounded-full grid place-items-center text-[10px] "+
+                  (st==='done'?'bg-green-500':st==='active'?'bg-brand animate-glow':'bg-slate3')}>{st==='done'?'✓':''}</div>
+                <div className="flex items-center gap-2">
+                  <span>{ic}</span>
+                  <div>
+                    <div className="text-sm font-semibold flex items-center gap-2">{t}
+                      {i===0 && <MoTBadge label="Filing"/>}
+                      {i===5 && <MoTBadge label="Getting paid"/>}
+                    </div>
+                    <div className="text-xs text-slate-400">{d}</div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* right column */}
+        <div className="space-y-4">
+          {/* payment method */}
+          <div className="card rounded-2xl p-5">
+            <div className="font-bold mb-3 flex items-center gap-2">Payment Method <MoTBadge label="Getting paid"/></div>
+            <div className="grid grid-cols-2 gap-2">
+              {[['deposit','Direct Deposit','1–2 business days','#22C55E'],['check','Mailed Check','5–7 business days','#94A3B8']].map(([k,l,t,c])=>(
+                <button key={k} onClick={()=>setMethod(k)}
+                  className={"rounded-xl p-3 border text-left transition "+(method===k?'border-brand bg-brand/10':'border-slate3 bg-slate2/40')}>
+                  <div className="font-semibold text-sm">{l}</div>
+                  <div className="text-xs" style={{color:c}}>{t}</div>
+                </button>
+              ))}
+            </div>
+            <div className="mt-3">
+              <div className="h-2 rounded-full bg-slate3 overflow-hidden">
+                <div className="h-full bg-gradient-to-r from-brand to-green-400 transition-all duration-700"
+                  style={{width: method==='deposit'?'90%':'40%'}}></div>
+              </div>
+              <div className="text-xs text-slate-400 mt-1">{method==='deposit'?'$1,840 arriving in 1–2 business days ⚡':'$1,840 mailed — allow 5–7 business days ✉️'}</div>
+            </div>
+          </div>
+
+          {/* supplement */}
+          <div className="card rounded-2xl p-5">
+            <div className="flex items-center justify-between mb-3">
+              <div className="font-bold">Supplement (Hidden Damage)</div>
+              {!supp && <button onClick={runSupplement} className="text-xs px-3 py-1.5 rounded-lg bg-amber2/20 border border-amber2/50 text-amber-200 font-semibold hover:bg-amber2/30">Simulate shop finding hidden damage</button>}
+            </div>
+            {!supp ? (
+              <div className="text-sm text-slate-400">During repair, the body shop may discover damage hidden behind the bumper. Trigger the supplement sub-process to see Adaeze's review and the shop payment.</div>
+            ) : (
+              <div className="space-y-2">
+                {[
+                  [1,'🔧','Body Shop','Raised supplement request — hidden frame damage ($410)'],
+                  [2,'📋','Adaeze (Adjuster)','Reviewing supplement documentation…'],
+                  [3,'✅','Adaeze (Adjuster)','Supplement approved — $410'],
+                  [4,'⚙️','Payments','Paid body shop directly — $410'],
+                ].map(([stg,ic,who,txt])=>(
+                  <div key={stg} className={"rounded-xl px-3 py-2 border flex items-center gap-2 text-sm transition "+
+                    (suppStage>=stg?'border-amber2/50 bg-amber2/10 animate-fadeUp':'border-slate3 bg-slate2/30 opacity-40')}>
+                    <span>{suppStage>stg||stg===4&&suppStage>=4?ic:suppStage===stg?'⏳':ic}</span>
+                    <div><div className="font-semibold text-xs">{who}</div><div className="text-xs text-slate-400">{txt}</div></div>
+                  </div>
+                ))}
+                {suppStage>=4 && <div className="text-center text-sm font-semibold text-green-400 animate-pop">Total paid out: ${(MONEY.net+MONEY.supplement).toLocaleString()} ($1,840 to Renata + $410 to shop)</div>}
+              </div>
+            )}
+          </div>
+
+          {/* struggle */}
+          <div className="card rounded-2xl p-5 border-red-500/40">
+            <div className="font-bold mb-2 flex items-center gap-2">Moment of Struggle <MoTBadge struggle/></div>
+            <div className="text-sm text-slate-300 flex items-start gap-2">
+              <span className="text-red-400 text-lg">⚠️</span>
+              <span><b>No status update while the car sits disassembled.</b> During the supplement review the customer receives no proactive communication — the highest-anxiety point in the repair, and the biggest opportunity to improve the experience.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   PROCESS EXPLORER — hardcoded SVG BPMN map
+   ============================================================ */
+function ProcessExplorer() {
+  const [sel, setSel] = useState(null); // {type:'node'|'gateway'|'end', data}
+  const [zoom, setZoom] = useState(1);
+
+  // hardcoded layout coordinates
+  const laneY = { customer:70, assistant:180, triage:290, photo:400, estimator:510, adjuster:620, payments:730, bodyshop:840 };
+  const N = (x,lane,node)=>({x, y:laneY[lane]+20, node});
+  // node placements (x grows left→right)
+  const place = {
+    intake:           N(180,'assistant',NODES[0]),
+    coverage_verify:  N(330,'triage',NODES[1]),
+    fraud_screen:     N(480,'triage',NODES[2]),
+    estimate:         N(630,'photo',NODES[3]),
+    estimator_review: N(780,'estimator',NODES[4]),
+    present_estimate: N(930,'triage',NODES[5]),
+    payment:          N(1080,'payments',NODES[6]),
+    supplement:       N(1230,'adjuster',NODES[7]),
+    closure:          N(1380,'triage',NODES[8]),
+  };
+  const gw = { // gateway diamonds {x,y,id}
+    1:{x:405,y:laneY.triage+20}, 2:{x:555,y:laneY.triage+20}, 3:{x:705,y:laneY.photo+20},
+    4:{x:855,y:laneY.estimator+20}, 5:{x:1005,y:laneY.triage+20}, 6:{x:1305,y:laneY.adjuster+20},
+  };
+  const ends = [
+    {id:'denied', x:405, y:laneY.customer+20},
+    {id:'siu', x:555, y:laneY.customer+20},
+    {id:'total_loss', x:855, y:laneY.customer+20},
+    {id:'closed', x:1455, y:laneY.customer+20},
+  ];
+  const lanes = [
+    ['customer','Customer','#A855F7'],
+    ['assistant','Claims Assistant','#3B82F6'],
+    ['triage','Intake & Triage System','#3B82F6'],
+    ['photo','Photo Estimate System','#3B82F6'],
+    ['estimator','Damage Estimator (Joaquin)','#3B82F6'],
+    ['adjuster','Claims Adjuster (Adaeze)','#3B82F6'],
+    ['payments','Payments System','#3B82F6'],
+    ['bodyshop','Body Shop','#94A3B8'],
+  ];
+  const W=1560, H=920;
+
+  function Node({p}){
+    const n=p.node; const c=POOLS[n.pool].color;
+    return (
+      <g style={{cursor:'pointer'}} onClick={()=>setSel({type:'node',data:n})}>
+        <rect x={p.x-58} y={p.y-26} width="116" height="52" rx="10"
+          fill="#1E293B" stroke={c} strokeWidth="2"/>
+        <text x={p.x} y={p.y-6} textAnchor="middle" fill="#E2E8F0" fontSize="10" fontWeight="700">{TYPE_ICON[n.type]} {n.lane.split(' ')[0]}</text>
+        <text x={p.x} y={p.y+9} textAnchor="middle" fill="#94A3B8" fontSize="8.5">{n.name.length>20?n.name.slice(0,18)+'…':n.name}</text>
+        {n.mot && <circle cx={p.x+50} cy={p.y-18} r="5" fill="#F59E0B"/>}
+      </g>
+    );
+  }
+  function Diamond({g,id}){
+    const gd=GATEWAYS[id];
+    return (
+      <g style={{cursor:'pointer'}} onClick={()=>setSel({type:'gateway',data:{id,...gd}})}>
+        <path d={`M${g.x} ${g.y-26} L${g.x+30} ${g.y} L${g.x} ${g.y+26} L${g.x-30} ${g.y} Z`}
+          fill="#0F172A" stroke="#F59E0B" strokeWidth="2"/>
+        <text x={g.x} y={g.y+4} textAnchor="middle" fill="#F59E0B" fontSize="13" fontWeight="800">×</text>
+        <text x={g.x} y={g.y+40} textAnchor="middle" fill="#64748B" fontSize="8">G{id}</text>
+      </g>
+    );
+  }
+  function End({e}){
+    const es=END_STATES[e.id];
+    return (
+      <g style={{cursor:'pointer'}} onClick={()=>setSel({type:'end',data:{id:e.id,...es}})}>
+        <circle cx={e.x} cy={e.y} r="26" fill="#0F172A" stroke={es.color} strokeWidth="3"/>
+        <text x={e.x} y={e.y+6} textAnchor="middle" fontSize="18">{es.icon}</text>
+      </g>
+    );
+  }
+  function Arrow({x1,y1,x2,y2,color='#475569',dashed}){
+    return <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={color} strokeWidth="2"
+      strokeDasharray={dashed?'5 5':'none'} markerEnd="url(#arr)"/>;
+  }
+
+  const p = place;
+  return (
+    <div className="max-w-7xl mx-auto px-4 py-6">
+      <div className="flex items-center justify-between mb-3">
+        <div>
+          <div className="text-xs uppercase tracking-wider text-slate-400">Process Explorer</div>
+          <h2 className="text-2xl font-black">End-to-End BPMN Map</h2>
+        </div>
+        <div className="flex items-center gap-2">
+          <button onClick={()=>setZoom(z=>Math.max(0.5,z-0.1))} className="w-8 h-8 rounded-lg bg-slate2 border border-slate3">−</button>
+          <span className="text-sm w-12 text-center">{Math.round(zoom*100)}%</span>
+          <button onClick={()=>setZoom(z=>Math.min(1.6,z+0.1))} className="w-8 h-8 rounded-lg bg-slate2 border border-slate3">+</button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-3 mb-3 text-xs">
+        {Object.entries(POOLS).map(([k,v])=>(<span key={k} className="flex items-center gap-1"><span className="w-3 h-3 rounded" style={{background:v.color}}></span>{v.label}</span>))}
+        <span className="flex items-center gap-1">⚙️ automated</span>
+        <span className="flex items-center gap-1">📋 manual</span>
+        <span className="flex items-center gap-1"><span className="w-3 h-3 rounded-full bg-amber2"></span>Moment of Truth</span>
+        <span className="flex items-center gap-1">◆ XOR gateway</span>
+      </div>
+
+      <div className="card rounded-2xl p-2 overflow-auto">
+        <svg viewBox={`0 0 ${W} ${H}`} style={{width:W*zoom, height:H*zoom, minWidth:'100%'}}>
+          <defs>
+            <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L8,3 L0,6 Z" fill="#64748B"/>
+            </marker>
+          </defs>
+          {/* lane bands */}
+          {lanes.map(([k,label,c],i)=>(
+            <g key={k}>
+              <rect x="120" y={laneY[k]-20} width={W-130} height="90" fill={i%2?'rgba(30,41,59,0.25)':'rgba(30,41,59,0.45)'} stroke="#334155"/>
+              <rect x="0" y={laneY[k]-20} width="120" height="90" fill={c+'22'} stroke="#334155"/>
+              <text x="60" y={laneY[k]+28} textAnchor="middle" fill={c} fontSize="10" fontWeight="700">
+                {label.length>16? label.split(' ').map((w,wi)=><tspan key={wi} x="60" dy={wi===0?0:11}>{w}</tspan>) : label}
+              </text>
+            </g>
+          ))}
+          {/* pool labels */}
+          <text x="14" y="40" fill="#A855F7" fontSize="11" fontWeight="800" transform="rotate(0)">POOLS</text>
+
+          {/* flow arrows main path */}
+          <Arrow x1={p.intake.x+58} y1={p.intake.y} x2={p.coverage_verify.x-58} y2={p.coverage_verify.y}/>
+          <Arrow x1={p.coverage_verify.x+58} y1={p.coverage_verify.y} x2={gw[1].x-30} y2={gw[1].y}/>
+          <Arrow x1={gw[1].x+30} y1={gw[1].y} x2={p.fraud_screen.x-58} y2={p.fraud_screen.y} color="#22C55E"/>
+          <Arrow x1={p.fraud_screen.x+58} y1={p.fraud_screen.y} x2={gw[2].x-30} y2={gw[2].y}/>
+          <Arrow x1={gw[2].x+30} y1={gw[2].y} x2={p.estimate.x-58} y2={p.estimate.y} color="#22C55E"/>
+          <Arrow x1={p.estimate.x+58} y1={p.estimate.y} x2={gw[3].x-30} y2={gw[3].y}/>
+          <Arrow x1={gw[3].x+30} y1={gw[3].y} x2={p.estimator_review.x-58} y2={p.estimator_review.y} color="#22C55E"/>
+          <Arrow x1={p.estimator_review.x+58} y1={p.estimator_review.y} x2={gw[4].x-30} y2={gw[4].y}/>
+          <Arrow x1={gw[4].x+30} y1={gw[4].y} x2={p.present_estimate.x-58} y2={p.present_estimate.y} color="#22C55E"/>
+          <Arrow x1={p.present_estimate.x+58} y1={p.present_estimate.y} x2={gw[5].x-30} y2={gw[5].y}/>
+          <Arrow x1={gw[5].x+30} y1={gw[5].y} x2={p.payment.x-58} y2={p.payment.y} color="#22C55E"/>
+          <Arrow x1={p.payment.x+58} y1={p.payment.y} x2={p.supplement.x-58} y2={p.supplement.y}/>
+          <Arrow x1={p.supplement.x+58} y1={p.supplement.y} x2={gw[6].x-30} y2={gw[6].y}/>
+          <Arrow x1={gw[6].x+30} y1={gw[6].y} x2={p.closure.x-58} y2={p.closure.y} color="#22C55E"/>
+          <Arrow x1={p.closure.x+58} y1={p.closure.y} x2={ends[3].x-26} y2={ends[3].y} color="#22C55E"/>
+
+          {/* gateway NO branches → end states (red/amber, dashed up to customer lane) */}
+          <Arrow x1={gw[1].x} y1={gw[1].y-26} x2={ends[0].x} y2={ends[0].y+26} color="#EF4444" dashed/>
+          <Arrow x1={gw[2].x} y1={gw[2].y-26} x2={ends[1].x} y2={ends[1].y+26} color="#F59E0B" dashed/>
+          <Arrow x1={gw[4].x} y1={gw[4].y-26} x2={ends[2].x} y2={ends[2].y+26} color="#F59E0B" dashed/>
+          {/* gateway 5 dispute loop back to adjuster */}
+          <Arrow x1={gw[5].x} y1={gw[5].y+26} x2={p.supplement.x} y2={p.supplement.y-26} color="#F59E0B" dashed/>
+          {/* body shop message exchange */}
+          <Arrow x1={p.supplement.x} y1={p.supplement.y+26} x2={p.supplement.x} y2={laneY.bodyshop-20} color="#94A3B8" dashed/>
+
+          {/* nodes */}
+          {Object.values(place).map((pp,i)=><Node key={i} p={pp}/>)}
+          {/* body shop box */}
+          <g style={{cursor:'pointer'}} onClick={()=>setSel({type:'node',data:{name:'Body Shop',pool:'bodyshop',lane:'Body Shop',type:'message',desc:'Collapsed pool. Repairs the vehicle and raises supplement requests for hidden damage via message exchange.'}})}>
+            <rect x={p.supplement.x-58} y={laneY.bodyshop-6} width="116" height="48" rx="10" fill="#1E293B" stroke="#94A3B8" strokeWidth="2"/>
+            <text x={p.supplement.x} y={laneY.bodyshop+16} textAnchor="middle" fill="#E2E8F0" fontSize="10" fontWeight="700">✉️ Body Shop</text>
+            <text x={p.supplement.x} y={laneY.bodyshop+30} textAnchor="middle" fill="#94A3B8" fontSize="8">supplement msg</text>
+          </g>
+          {/* customer start */}
+          <g style={{cursor:'pointer'}} onClick={()=>setSel({type:'node',data:{name:'Renata (Customer)',pool:'customer',lane:'Customer',type:'human',desc:'The policyholder. Reports the incident, uploads photos, accepts the estimate and chooses payment method.'}})}>
+            <circle cx="60" cy={laneY.customer+20} r="24" fill="#0F172A" stroke="#A855F7" strokeWidth="3"/>
+            <text x="60" y={laneY.customer+26} textAnchor="middle" fontSize="16">👩</text>
+          </g>
+          <Arrow x1="84" y1={laneY.customer+20} x2={p.intake.x} y2={p.intake.y-26} color="#A855F7" dashed/>
+
+          {/* gateways */}
+          {Object.entries(gw).map(([id,g])=><Diamond key={id} g={g} id={parseInt(id)}/>)}
+          {/* end states */}
+          {ends.map((e,i)=><End key={i} e={e}/>)}
+        </svg>
+      </div>
+
+      {/* detail panel */}
+      {sel && (
+        <div className="card rounded-2xl p-5 mt-4 animate-fadeUp">
+          {sel.type==='node' && (
+            <div>
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-2xl">{TYPE_ICON[sel.data.type]}</span>
+                <div>
+                  <div className="font-bold text-lg">{sel.data.name}</div>
+                  <div className="text-xs" style={{color:POOLS[sel.data.pool].color}}>{POOLS[sel.data.pool].label} · {sel.data.lane} · {sel.data.type} task</div>
+                </div>
+                {sel.data.mot && <MoTBadge label={sel.data.motLabel}/>}
+              </div>
+              <p className="text-sm text-slate-300">{sel.data.desc}</p>
+            </div>
+          )}
+          {sel.type==='gateway' && (
+            <div>
+              <div className="font-bold text-lg mb-1 text-amber-300">◆ Gateway {sel.data.id} (XOR)</div>
+              <div className="text-sm font-semibold mb-3">{sel.data.q}</div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="rounded-xl p-3 bg-green-500/10 border border-green-600/40">
+                  <div className="text-xs text-slate-400 mb-1">Yes / Accepted</div>
+                  <div className="text-sm font-semibold text-green-300">{sel.data.yes}</div>
+                </div>
+                <div className="rounded-xl p-3 bg-red-500/10 border border-red-600/40">
+                  <div className="text-xs text-slate-400 mb-1">No / Disputed</div>
+                  <div className="text-sm font-semibold text-red-300">{sel.data.no}</div>
+                </div>
+              </div>
+            </div>
+          )}
+          {sel.type==='end' && (
+            <div className="text-center">
+              <div className="text-4xl mb-2">{sel.data.icon}</div>
+              <div className="font-bold text-lg" style={{color:sel.data.color}}>{sel.data.label}</div>
+              <div className="text-sm text-slate-400">{sel.data.sub}</div>
+            </div>
+          )}
+          <button onClick={()=>setSel(null)} className="mt-3 text-xs text-slate-400 hover:text-white">✕ close</button>
+        </div>
+      )}
+      {!sel && <div className="text-center text-sm text-slate-500 mt-4">Click any node, gateway diamond, or end-state circle to inspect it.</div>}
+    </div>
+  );
+}
+
+/* ============================================================
+   ROOT
+   ============================================================ */
+function App() {
+  const [page, setPage] = useState('home');
+  const [claim, setClaim] = useState(null);
+  const [scenario, setScenario] = useState({...DEFAULT_SCENARIO});
+  return (
+    <div className="min-h-screen">
+      <Nav page={page} setPage={setPage} hasClaim={!!(claim&&claim.endState==='closed')}/>
+      {page==='home' && <Home setPage={setPage}/>}
+      {page==='file' && <FileClaim claim={claim} setClaim={setClaim} setPage={setPage} scenario={scenario} setScenario={setScenario}/>}
+      {page==='status' && <Dashboard claim={claim} setPage={setPage}/>}
+      {page==='explorer' && <ProcessExplorer/>}
+      <div className="text-center text-xs text-slate-600 py-6">GEICO Auto Damage Claim — AI Process Simulator · CIS 8010 · simulation only, not affiliated with GEICO</div>
+    </div>
+  );
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
